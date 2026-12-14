@@ -1,4 +1,5 @@
 use base::{
+    location::FileId,
     path::{PathFlags, TreePath},
     types::Identifier,
     vars,
@@ -11,10 +12,11 @@ use prelude::Intrinsic;
 use crate::{IrModuleBuilder, Module, ProcIndex, opt::OptimizationTimings};
 
 /// walks declarations in the same order as semantic analysis, so proc ids match its walk
-pub fn lower(ast: &AST, tree: &ObjectTree, optimize: bool) -> (Module, OptimizationTimings) {
+pub fn lower(ast: &AST, tree: &ObjectTree, builtin_files: &[FileId], optimize: bool) -> (Module, OptimizationTimings) {
     let mut lowering = Lowering {
         ast,
         tree,
+        builtin_files,
         builder: IrModuleBuilder::new(ast),
         index: ProcIndex::default(),
     };
@@ -30,6 +32,7 @@ pub fn lower(ast: &AST, tree: &ObjectTree, optimize: bool) -> (Module, Optimizat
 struct Lowering<'a> {
     ast: &'a AST,
     tree: &'a ObjectTree,
+    builtin_files: &'a [FileId],
     builder: IrModuleBuilder<'a>,
     index: ProcIndex,
 }
@@ -118,9 +121,12 @@ impl Lowering<'_> {
 
                 // `/obj/thing/update_icon()` with no statements still replaces the parent's proc, a body-less
                 // `proc/` declaration is a prelude stub the vm implements
+                // codebases also can have an empty `/atom/proc/update_icon_state()` so lets not forget that
+                let is_builtin = self.builtin_files.contains(&location.file);
                 let is_override = !path.flags.intersects(PathFlags::IS_PROC | PathFlags::IS_VERB);
-                let body = (body.is_some() || is_override).then_some(proc);
-                self.index.set_body(id, name, body);
+                // special case for our prelude files
+                let is_builtin_stub = body.is_none() && !is_override && is_builtin;
+                self.index.set_body(id, name, (!is_builtin_stub).then_some(proc));
             },
 
             Declaration::Override { name, value, location } => {
@@ -204,7 +210,7 @@ mod tests {
         let mut ast = ast::parse(&tokens).expect("fixture should parse");
         let (tree, errors) = sema::analyze(&mut ast);
         assert!(errors.is_empty(), "{errors:?}");
-        let (module, _) = lower(&ast, &tree, true);
+        let (module, _) = lower(&ast, &tree, &[], true);
 
         (tree, module)
     }
@@ -250,7 +256,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let mut ast = ast::parse(&tokens).expect("fixture should parse");
         let (tree, _) = sema::analyze(&mut ast);
-        let (module, _) = lower(&ast, &tree, true);
+        let (module, _) = lower(&ast, &tree, &[], true);
 
         let body = tree
             .id_of(&TreePath::parse(owner))

@@ -1655,7 +1655,7 @@ mod tests {
         let mut ast = ast::parse(&tokens).expect("fixture should parse");
         let (tree, errors) = sema::analyze(&mut ast);
         assert!(errors.is_empty(), "{errors:?}");
-        let (module, _) = ir::lower(&ast, &tree, true);
+        let (module, _) = ir::lower(&ast, &tree, &[], true);
 
         (tree, module)
     }

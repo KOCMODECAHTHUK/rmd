@@ -49,7 +49,7 @@ fn analyze_fixture(source: &str) -> (ObjectTree, ir::Module) {
     let mut ast = ast::parse(&preprocessed.tokens).expect("fixture should parse");
     let (tree, errors) = sema::analyze(&mut ast);
     assert!(errors.is_empty(), "{errors:?}");
-    let (module, _) = ir::lower(&ast, &tree, true);
+    let (module, _) = ir::lower(&ast, &tree, &preprocessed.builtin_files, true);
 
     (tree, module)
 }

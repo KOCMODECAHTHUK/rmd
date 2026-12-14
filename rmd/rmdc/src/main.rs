@@ -243,7 +243,7 @@ fn dump_ir(path: &Path, selection: EntrySelection, is_stddef: bool) -> Result<()
 
     let mut ast = ast::parse(&preprocessed.tokens)?;
     let (tree, _) = sema::analyze(&mut ast);
-    let (module, _) = ir::lower(&ast, &tree, false);
+    let (module, _) = ir::lower(&ast, &tree, &preprocessed.builtin_files, false);
     let color = env::var("DM_COLOR").is_ok();
     let output = match selection {
         EntrySelection::All => ir::disasm::dump_with(&module, color),
@@ -271,7 +271,7 @@ fn dump_bytecode(path: &Path, selection: EntrySelection, is_stddef: bool) -> Res
 
     let mut ast = ast::parse(&preprocessed.tokens)?;
     let (tree, _) = sema::analyze(&mut ast);
-    let (module, _) = ir::lower(&ast, &tree, true);
+    let (module, _) = ir::lower(&ast, &tree, &preprocessed.builtin_files, true);
     let module = match selection {
         EntrySelection::All => codegen::generate(&module)?,
         selection => {
@@ -345,7 +345,7 @@ fn bake_map(
         ))
     })?;
     let (tree, errors) = sema::analyze(&mut ast);
-    let (mut ir_module, _) = ir::lower(&ast, &tree, true);
+    let (mut ir_module, _) = ir::lower(&ast, &tree, &preprocessed.builtin_files, true);
     let uses = ir_module.procs.iter().flat_map(|procedure| {
         ir_module
             .named_variables(procedure)
@@ -660,7 +660,7 @@ fn evaluate_file_with(
         ))
     })?;
     let (tree, errors) = sema::analyze(&mut ast);
-    let (module, _) = ir::lower(&ast, &tree, true);
+    let (module, _) = ir::lower(&ast, &tree, &preprocessed.builtin_files, true);
     for error in &errors {
         eprintln!(
             "{}",
@@ -990,6 +990,16 @@ mod tests {
         assert_eq!(
             evaluate_file(&path).expect("evaluate hello world"),
             vec![String::from("55")]
+        );
+    }
+
+    #[test]
+    fn eval_calls_inherited_empty_project_procs() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval_empty_proc.dm");
+
+        assert_eq!(
+            evaluate_file(&path).expect("evaluate inherited empty proc"),
+            vec![String::from("PASS")]
         );
     }
 

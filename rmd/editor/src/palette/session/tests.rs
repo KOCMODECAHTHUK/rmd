@@ -70,7 +70,7 @@ fn palette_thumbnails_fall_back_to_a_standalone_bake_when_no_sprite_matches() {
         let mut ast = ast::parse(&preprocessed.tokens).expect("parse");
         let (tree, errors) = sema::analyze(&mut ast);
         assert!(errors.is_empty(), "{errors:?}");
-        let (module, _) = ir::lower(&ast, &tree, baking);
+        let (module, _) = ir::lower(&ast, &tree, &preprocessed.builtin_files, baking);
 
         (tree, module)
     };

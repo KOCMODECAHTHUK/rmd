@@ -276,7 +276,7 @@ fn compile_view<'a>(
     let profile = generate.then(|| select_profile(&tree, &files, options, forced));
     let (module, optimization_timings) = match &profile {
         Some(ProfileSelection { chosen: Some(_), .. }) => {
-            let (module, timings) = ir::lower(&ast, &tree, options.optimizations_enabled);
+            let (module, timings) = ir::lower(&ast, &tree, &preprocessed.builtin_files, options.optimizations_enabled);
             (Some(module), timings)
         },
         _ => (None, ir::opt::OptimizationTimings::default()),
