@@ -39,7 +39,7 @@ use std::{
 use dmi::{IconFile, metadata::IconState};
 use ir::ProcIndex;
 use objtree::{ObjectTree, ProcDecl, TypeId, VarDecl};
-use preprocessor::Preprocessor;
+use preprocessor::{Preprocessed, Preprocessor};
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -327,56 +327,13 @@ fn bake_map(
     let arena = StrArena::new();
     let preprocessed = preprocessor(&arena, is_stddef).with_baking(true).run(entry)?;
     let source_root = source_root(&preprocessed.sources, preprocessed.entry, entry);
-    for error in &preprocessed.errors {
-        eprintln!(
-            "{}",
-            error.display(relative_path(&preprocessed.sources, source_root, error.location.file))
-        );
-    }
-    if !preprocessed.is_ok() {
-        return Err("preprocessing failed".into());
-    }
-    let mut ast = ast::parse(&preprocessed.tokens).map_err(|error| {
-        io::Error::other(format_parse_error(
-            &error,
-            &preprocessed.sources,
-            preprocessed.entry,
-            entry,
-        ))
-    })?;
-    let (tree, errors) = sema::analyze(&mut ast);
-    let (mut ir_module, _) = ir::lower(&ast, &tree, &preprocessed.builtin_files, true);
-    let uses = ir_module.procs.iter().flat_map(|procedure| {
-        ir_module
-            .named_variables(procedure)
-            .map(|(name, location)| (name.as_str(), location))
-    });
-    for error in
-        preprocessor::macros_used_before_definition(&preprocessed.defines, &preprocessed.sources, source_root, uses)
-    {
-        eprintln!(
-            "{}",
-            error.display(relative_path(&preprocessed.sources, source_root, error.location.file))
-        );
-    }
-
-    for error in &errors {
-        eprintln!(
-            "{}",
-            error.display(relative_path(&preprocessed.sources, source_root, error.location.file))
-        );
-    }
-    if !errors.is_empty() {
-        return Err("semantic analysis failed".into());
-    }
-
+    let (tree, mut ir_module) = compile_for_execution(&preprocessed, entry, source_root)?;
     let profile = vm::bake::profile_type(&tree).map_err(|error| error.to_string())?;
 
     let definition = vm::profile::ProfileDefinition::resolve(&tree, &ir_module.index, profile);
     let roots = definition.entry_points();
     let module = codegen::generate_reachable(&ir_module, &tree, &roots, &vm::bake::host_reads())?;
     let embedded_icons = ir_module.embedded_icons.drain().collect::<HashMap<_, _>>();
-    drop(ast);
     eprintln!("compiled in {:.2}s", compile_started.elapsed().as_secs_f32());
     let roots = entry
         .parent()
@@ -622,25 +579,9 @@ fn report_bake_output(bake: &mut vm::bake::Bake) {
     }
 }
 
-fn eval(path: &Path, selection: EntrySelection, limits: vm::Limits, is_stddef: bool) -> Result<(), Box<dyn Error>> {
-    for line in evaluate_file_with(path, selection, limits, is_stddef)? {
-        println!("{line}");
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-fn evaluate_file(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    evaluate_file_with(path, EntrySelection::Auto, vm::Limits::default(), true)
-}
-
-fn evaluate_file_with(
-    path: &Path, selection: EntrySelection, limits: vm::Limits, is_stddef: bool,
-) -> Result<Vec<String>, Box<dyn Error>> {
-    let arena = StrArena::new();
-    let preprocessed = preprocessor(&arena, is_stddef).run(path)?;
-    let source_root = source_root(&preprocessed.sources, preprocessed.entry, path);
+fn compile_for_execution(
+    preprocessed: &Preprocessed<'_>, path: &Path, source_root: &Path,
+) -> Result<(ObjectTree, ir::Module), Box<dyn Error>> {
     for error in &preprocessed.errors {
         eprintln!(
             "{}",
@@ -671,6 +612,29 @@ fn evaluate_file_with(
         return Err("semantic analysis failed".into());
     }
 
+    Ok((tree, module))
+}
+
+fn eval(path: &Path, selection: EntrySelection, limits: vm::Limits, is_stddef: bool) -> Result<(), Box<dyn Error>> {
+    for line in evaluate_file_with(path, selection, limits, is_stddef)? {
+        println!("{line}");
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+fn evaluate_file(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    evaluate_file_with(path, EntrySelection::Auto, vm::Limits::default(), true)
+}
+
+fn evaluate_file_with(
+    path: &Path, selection: EntrySelection, limits: vm::Limits, is_stddef: bool,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let arena = StrArena::new();
+    let preprocessed = preprocessor(&arena, is_stddef).run(path)?;
+    let source_root = source_root(&preprocessed.sources, preprocessed.entry, path);
+    let (tree, module) = compile_for_execution(&preprocessed, path, source_root)?;
     let entry = resolve_entry(&tree, &module.index, &selection)?;
     let module = codegen::generate_reachable(&module, &tree, &[entry.proc], &[])?;
     let mut runtime = vm::Runtime::default();
@@ -990,6 +954,22 @@ mod tests {
         assert_eq!(
             evaluate_file(&path).expect("evaluate hello world"),
             vec![String::from("55")]
+        );
+    }
+
+    #[test]
+    fn eval_expands_a_late_macro_inside_an_expansion() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval_late_macro.dm");
+        assert_eq!(evaluate_file(&path).expect("evaluate nested macro"), ["macro"]);
+    }
+
+    #[test]
+    fn eval_allows_calls_to_procs_with_names_used_by_later_macros() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval_proc_and_macro.dm");
+
+        assert_eq!(
+            evaluate_file(&path).expect("both the proc and macro should work"),
+            vec![String::from("proc"), String::from("macro")]
         );
     }
 

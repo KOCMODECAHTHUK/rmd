@@ -146,10 +146,9 @@ but it keeps lines that follow `// END_INCLUDE`:
 #endif
 ```
 
-The profile must come after the codebase. A macro applies only after its `#define`, and a later
-proc or var definition on a type replaces an earlier one. A profile included earlier cannot use
-the codebase's macros, and the codebase's own procs replace the profile's overrides. The compiler
-reports a macro used before its definition as `DR0404`.
+Place the profile after the codebase so its proc and var overrides take precedence. Profile code
+can use macros defined in a later include. Conditional directives such as `#ifdef` still test
+which definitions are active at that point in the source.
 
 The profile instance is the `src` value for each hook. Store persistent profile settings in its
 variables. Use `New()` for setup and call the parent implementation when the profile inherits from

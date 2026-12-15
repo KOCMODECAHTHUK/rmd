@@ -13,6 +13,7 @@ mod prelude;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use base::{
@@ -20,10 +21,14 @@ use base::{
     location::{FileId, Location},
     source::SourceMap,
 };
-use lexer::{IndentState, Lexer, token::Token};
+use lexer::{
+    IndentState, Lexer,
+    token::{SoftKeyword, Token},
+};
+use rustc_hash::FxHashMap;
 
 use crate::{
-    define::{BodyPart, DefineTable},
+    define::{Define, DefineTable},
     diagnostic::{Code, Level, PragmaTable},
     error::PreprocessError,
     expand::Arguments,
@@ -144,11 +149,14 @@ impl Preprocessed<'_> {
 }
 
 type ProgressHook<'a> = Box<dyn FnMut(&Path) -> bool + 'a>;
+type FirstDefines<'a> = FxHashMap<&'a str, (usize, Rc<Define<'a>>)>;
 
 pub struct Preprocessor<'a> {
     arena: &'a StrArena,
     sources: SourceMap<'a>,
     defines: DefineTable<'a>,
+    first_defines: Option<FirstDefines<'a>>,
+    forward_defines: FxHashMap<&'a str, Rc<Define<'a>>>,
     include_stack: Vec<IncludeState<'a>>,
     // expanded tokens still to be read, last one first
     pending: Vec<RawToken<'a>>,
@@ -196,6 +204,8 @@ impl<'a> Preprocessor<'a> {
             arena,
             sources: SourceMap::new(),
             defines: DefineTable::with_builtins(),
+            first_defines: None,
+            forward_defines: FxHashMap::default(),
             include_stack: Vec::new(),
             pending: Vec::new(),
             expansions: Vec::new(),
@@ -288,46 +298,28 @@ impl<'a> Preprocessor<'a> {
     }
 
     pub fn run(mut self, entry: impl AsRef<Path>) -> PreprocessResult<Preprocessed<'a>> {
-        let mut files = std::mem::take(&mut self.prelude);
-        if self.include_core {
-            files.splice(0..0, core_files());
-        }
-        for file in files {
-            match file {
-                PreludeFile::Embedded(name, contents) => self.open_embedded(name, contents),
-                PreludeFile::Disk(path) => self.include_file(&path, Location::default()),
-            }
-
-            self.drain();
-            self.end_stream();
-        }
-
         let entry = normalize(entry.as_ref());
-        let entry_errors = self.errors.len();
-        self.include_file(&entry, Location::default());
-
-        if self.include_stack.is_empty()
-            && let Some(error) = self
-                .errors
-                .get(entry_errors..)
-                .unwrap_or_default()
-                .iter()
-                .find(|e| e.is_fatal())
-        {
-            return Err(error.clone());
+        let mut prelude = std::mem::take(&mut self.prelude);
+        if self.include_core {
+            prelude.splice(0..0, core_files());
         }
+        let postlude = std::mem::take(&mut self.postlude);
 
-        self.drain();
-        self.end_stream();
+        self.process_files(&prelude);
+        let project_start = self.output.len();
+        self.first_defines = Some(FxHashMap::default());
+        self.process_project(&entry, &postlude)?;
 
-        for file in std::mem::take(&mut self.postlude) {
-            match file {
-                PreludeFile::Embedded(name, contents) => self.open_embedded(name, contents),
-                PreludeFile::Disk(path) => self.include_file(&path, Location::default()),
-            }
-
-            self.drain();
-            self.end_stream();
+        let mut definitions = self.first_defines.take().unwrap_or_default();
+        if !self.aborted && self.needs_forward_expansion(project_start, &mut definitions) {
+            let mut replay = Self::new(self.arena)
+                .with_source_cache(std::mem::take(&mut self.source_cache))
+                .with_output(std::mem::take(&mut self.output));
+            replay.progress = self.progress.take();
+            replay.process_files(&prelude);
+            replay.forward_defines = definitions.into_iter().map(|(name, (_, def))| (name, def)).collect();
+            replay.process_project(&entry, &postlude)?;
+            self = replay;
         }
 
         if !self.conditionals.is_empty() {
@@ -352,6 +344,65 @@ impl<'a> Preprocessor<'a> {
             errors: self.errors,
             source_cache: self.source_cache,
         })
+    }
+
+    fn process_files(&mut self, files: &[PreludeFile]) {
+        for file in files {
+            match file {
+                PreludeFile::Embedded(name, contents) => self.open_embedded(name, contents),
+                PreludeFile::Disk(path) => self.include_file(path, Location::default()),
+            }
+            self.drain();
+            self.end_stream();
+        }
+    }
+
+    fn process_project(&mut self, entry: &Path, postlude: &[PreludeFile]) -> PreprocessResult<()> {
+        let entry_errors = self.errors.len();
+        self.include_file(entry, Location::default());
+        if self.include_stack.is_empty()
+            && let Some(error) = self.errors[entry_errors..].iter().find(|e| e.is_fatal())
+        {
+            return Err(error.clone());
+        }
+
+        self.drain();
+        self.end_stream();
+        self.process_files(postlude);
+        Ok(())
+    }
+
+    fn needs_forward_expansion(&self, project_start: usize, definitions: &mut FirstDefines<'a>) -> bool {
+        if definitions.is_empty() {
+            return false;
+        }
+        for (index, declaration) in self.output.windows(4).enumerate() {
+            if let [
+                (Token::Soft(SoftKeyword::Proc | SoftKeyword::Verb), _),
+                (Token::Slash, _),
+                (token, _),
+                (Token::ParenLeft, _),
+            ] = declaration
+                && let Some(name) = token.word()
+                && definitions.get(name).is_some_and(|(start, _)| index + 2 < *start)
+            {
+                definitions.remove(name);
+            }
+        }
+        self.output[project_start..]
+            .iter()
+            .enumerate()
+            .any(|(offset, (token, _))| {
+                let index = project_start + offset;
+                token
+                    .word()
+                    .and_then(|name| definitions.get(name))
+                    .is_some_and(|(start, def)| {
+                        index < *start
+                            && (!def.is_function_like()
+                                || matches!(self.output.get(index + 1), Some((Token::ParenLeft, _))))
+                    })
+            })
     }
 
     fn diagnose(&mut self, code: Code, location: Location, message: impl Into<String>) {
@@ -392,40 +443,6 @@ pub fn render(tokens: &[Spanned<'_>]) -> String {
     }
 
     out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
-}
-
-pub fn macros_used_before_definition<'n>(
-    defines: &DefineTable<'_>, sources: &SourceMap<'_>, root: &Path,
-    uses: impl IntoIterator<Item = (&'n str, Location)>,
-) -> Vec<PreprocessError> {
-    let mut reported = HashSet::new();
-    let mut errors = Vec::new();
-    for (name, location) in uses {
-        let Some(define) = defines.get(name) else {
-            continue;
-        };
-
-        let is_self_reference =
-            matches!(define.body.as_slice(), [BodyPart::Token(Token::Identifier(body))] if *body == name);
-        if define.builtin.is_some() || define.is_function_like() || is_self_reference || !reported.insert(name) {
-            continue;
-        }
-
-        let path = sources
-            .path(define.location.file)
-            .map(|path| path.strip_prefix(root).unwrap_or(path));
-        errors.push(PreprocessError::new(
-            Code::ItemDoesntExist,
-            Code::ItemDoesntExist.default_level(),
-            location,
-            format!(
-                "'{name}' is used before its #define at {}, macros only apply after they are defined",
-                define.location.display(path)
-            ),
-        ));
-    }
-
-    errors
 }
 
 #[cfg(test)]

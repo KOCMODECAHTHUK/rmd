@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 
 use base::{file_path, location::Location};
 use lexer::token::Token;
@@ -115,13 +115,20 @@ impl<'a> Preprocessor<'a> {
             },
             _ => body,
         };
-        self.defines.define(Define {
+        self.forward_defines.remove(name);
+        let define = Rc::new(Define {
             name,
             params,
             body,
             location,
             builtin: None,
         });
+        if let Some(definitions) = &mut self.first_defines {
+            definitions
+                .entry(name)
+                .or_insert_with(|| (self.output.len(), define.clone()));
+        }
+        self.defines.insert(define);
     }
 
     /// `#define FILE_DIR "icons"`
@@ -304,6 +311,7 @@ impl<'a> Preprocessor<'a> {
             return;
         };
 
+        self.forward_defines.remove(name);
         if self.defines.undef(name).is_none() {
             self.diagnose(
                 Code::UndefineMissingDirective,
@@ -378,7 +386,7 @@ impl<'a> Preprocessor<'a> {
             if let Some(word) = token.word() {
                 if word == "defined" {
                     expand = false;
-                } else if expand && self.try_macro(word, raw) {
+                } else if expand && self.try_macro(word, raw, false) {
                     continue;
                 }
             } else if token == Token::ParenRight {
