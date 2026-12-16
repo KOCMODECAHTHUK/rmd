@@ -1,8 +1,8 @@
 // rmd embeds this profile for the Forced bundled profile setting. To make the profile part of a
-// tgstation checkout instead, copy it there and `#include` it from `tgstation.dme` after
-// `// END_INCLUDE`. BYOND skips it because of the guard below. The build tool passes CBT, which
-// MAP_SWITCH needs to pick the runtime rock and wall icons, so also `#define CBT` inside the dme's
-// `__DEMIR_BAKE__` branch.
+// tgstation checkout instead, copy it there and `#include` it anywhere in `tgstation.dme`. BYOND
+// skips it because of the guard below. The build tool passes CBT, which MAP_SWITCH needs to pick
+// the runtime rock and wall icons, so also `#define CBT` above the dme's includes, in its own
+// `#ifdef __DEMIR_BAKE__` block.
 //
 // The profile runs the codebase's own smoothing and icon code without starting any subsystem.
 // `Initialize(TRUE)` faults on nearly every atom, so each hook sets up only the vars its icon code
@@ -104,6 +104,9 @@
 	InitGlobalalldirs()
 	InitGlobaladjacent_direction_lookup()
 	InitGlobalpipe_color_name()
+	InitGlobalsortInstance()
+	InitGlobalpipe_colors_ordered()
+	InitGlobaltopdown_planes()
 	InitGlobalwire_node_generating_types()
 	InitGlobalemissive_color()
 	InitGlobalem_block_color()
@@ -177,8 +180,6 @@
 
 // atmos_init() finds the nodes and redraws the device. It does not build pipe networks.
 /obj/machinery/atmospherics/demir_bake_appearance()
-	nodes = list()
-	nodes.len = device_type
 	if(SSgreyscale)
 		atmos_init()
 		return
@@ -263,8 +264,7 @@
 	icon_state = null
 	overlays = list()
 	for(var/atom/movable/spawned in owned_spawned)
-		var/image/preview = new
-		preview.appearance = spawned.appearance
+		var/image/preview = image(spawned)
 		overlays += preview
 
 // /datum/element/undertile hides cables and pipes on COMSIG_OBJ_HIDE. Signals do not run in a
@@ -604,6 +604,8 @@
 // can_be_node().
 /obj/machinery/atmospherics/demir_prepare_state()
 	..()
+	nodes = list()
+	nodes.len = device_type
 	if(pipe_flags & PIPING_CARDINAL_AUTONORMALIZE)
 		normalize_cardinal_directions()
 	set_init_directions(initialize_directions)

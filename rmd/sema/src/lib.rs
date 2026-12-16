@@ -1,10 +1,12 @@
 pub mod error;
 mod istype;
+mod list_arguments;
 mod walk;
 
 use base::{
+    location::Location,
     path::{PathFlags, TreePath},
-    types::{Identifier, InputType, TypeSpec, Value},
+    types::{Identifier, InputType, TypeSpec, Value, VarModifiers},
     vars::{self, NAME},
 };
 use std::str::FromStr;
@@ -12,13 +14,17 @@ use std::str::FromStr;
 use ast::{
     AST, Declaration, Expression, ExpressionId, Literal, Statement,
     constant::fold,
-    intrinsic::{IntrinsicMarkerError, intrinsic_marker},
+    intrinsic::{INTRINSIC_MARKER, IntrinsicMarkerError, intrinsic_marker},
 };
-use objtree::{ObjectTree, ParamDecl, ProcDecl, ResolvedVarType, TypeId, VarDecl, VarTypeKind};
-use prelude::Intrinsic;
+use objtree::{ObjectTree, ParamDecl, ProcDecl, ResolvedVarType, SEALED_TYPES, TypeId, VarDecl, VarTypeKind};
+use prelude::{Intrinsic, IntrinsicType};
 use rustc_hash::FxHashMap;
 
-use crate::error::{SemaError, SemaErrorKind};
+use crate::{
+    error::{SemaError, SemaErrorKind},
+    istype::ImplicitIstype,
+    list_arguments::ListArguments,
+};
 
 pub struct Analyzer<'a> {
     ast: &'a mut AST,
@@ -33,6 +39,19 @@ struct VarFacts {
     annotation: Option<TypeSpec>,
     /// `var/x = TRUE`
     initializer_type: Option<VarTypeKind>,
+    /// `var/x = list()`
+    builds_object: bool,
+}
+
+impl VarFacts {
+    /// `v = 1` above `var/v = 2`
+    fn overrides_declaration_below(&self, modifiers: VarModifiers, declaration_builds_object: bool) -> bool {
+        if modifiers.is_const {
+            return false;
+        }
+
+        self.builds_object || !(modifiers.is_shared() || declaration_builds_object)
+    }
 }
 
 impl<'a> Analyzer<'a> {
@@ -65,9 +84,18 @@ impl<'a> Analyzer<'a> {
         self.resolve_names();
         self.resolve_var_types();
         self.tree.number_shared_vars();
-        self.resolve_implicit_istype();
+        self.check_expressions();
 
         (self.tree, self.errors)
+    }
+
+    fn check_expressions(&mut self) {
+        let mut checks = (ImplicitIstype::default(), ListArguments::default());
+        walk::walk_expressions(self.ast, &self.tree, &mut checks);
+        let (istype, lists) = checks;
+
+        self.resolve_implicit_istype(istype);
+        self.errors.extend(lists.errors);
     }
 
     fn inherit_override_declarations(&mut self) {
@@ -160,10 +188,47 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// only the prelude file that defines a sealed type can put something under it
+    fn reject_member(
+        &mut self, sealed: impl IntoIterator<Item = IntrinsicType>, owner: &TreePath, name: Option<&Identifier>,
+        location: Location,
+    ) {
+        let sealed = sealed
+            .into_iter()
+            .find_map(|ty| self.tree.leading_type(owner, ty))
+            .filter(|sealed| sealed.location.get().file != location.file)
+            .and_then(|sealed| sealed.path.name().cloned());
+
+        if let (Some(sealed), Some(name)) = (sealed, name.cloned()) {
+            let kind = SemaErrorKind::SealedDerivedType { sealed, name };
+            self.errors.push(SemaError::new(kind, location));
+        }
+    }
+
+    fn reject_assignment(&mut self, owner: &TreePath, name: Option<&Identifier>, location: Location) {
+        // the only var of a sealed type that a codebase can set
+        let is_savefile_version = name.is_some_and(|name| name.as_str() == vars::BYOND_VERSION)
+            && self
+                .tree
+                .leading_type(owner, IntrinsicType::Savefile)
+                .is_some_and(|savefile| savefile.path.segments == owner.segments);
+
+        if !is_savefile_version {
+            self.reject_member(SEALED_TYPES, owner, name, location);
+        }
+    }
+
     fn walk(&mut self, declaration: &Declaration, prefix: &TreePath) {
         match declaration {
             Declaration::Type { path, body, location } => {
                 let full = prefix.concat(path);
+                // `/world` takes procs but no types
+                self.reject_member(
+                    SEALED_TYPES.into_iter().chain([IntrinsicType::World]),
+                    &TreePath::new(full.declaration_owner().to_vec(), true),
+                    full.name(),
+                    *location,
+                );
                 self.tree.define(&full, *location);
 
                 for child in body {
@@ -182,13 +247,17 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let owner = prefix.concat(&TreePath::new(path.declaration_owner().to_vec(), path.absolute));
+                let declares = path.flags.contains(PathFlags::IS_VAR);
+                match declares {
+                    true => self.reject_member(SEALED_TYPES, &owner, path.name(), *location),
+                    false => self.reject_assignment(&owner, path.name(), *location),
+                }
                 let id = self.tree.register(&owner, *location);
 
                 let Some(name) = path.name().cloned() else {
                     return;
                 };
 
-                let declares = path.flags.contains(PathFlags::IS_VAR);
                 let inherited = (!declares)
                     .then(|| self.tree.var_inherited(id, &name).cloned())
                     .flatten();
@@ -206,17 +275,33 @@ impl<'a> Analyzer<'a> {
                     None if sized => Value::Unevaluated,
                     None => Value::Null,
                 };
+                let builds_object = sized || initializer.is_some_and(|expr| builds_object(self.ast, &self.tree, expr));
                 let Some(decl) = self.tree.get_mut(id) else {
                     return;
                 };
 
-                if declares && decl.vars.contains_key(&name) {
+                let is_already_declared = decl.vars.get(&name).is_some_and(|var| var.declared);
+                if declares && is_already_declared {
                     self.errors
                         .push(SemaError::new(SemaErrorKind::DuplicateVar(name.clone()), *location));
                 }
 
-                let is_already_declared = decl.vars.get(&name).is_some_and(|var| var.declared);
                 let key = (id, name.clone());
+                if declares
+                    && let Some(overridden) = decl.vars.get_mut(&name).filter(|var| !var.declared)
+                    && self
+                        .var_facts
+                        .get(&key)
+                        .is_some_and(|facts| facts.overrides_declaration_below(modifiers, builds_object))
+                {
+                    overridden.declared = true;
+                    overridden.declared_type = declared_type;
+                    overridden.modifiers = modifiers;
+                    self.var_facts.entry(key).or_default().annotation = as_type.clone();
+
+                    return;
+                }
+
                 let annotation = match as_type {
                     Some(spec) => Some(spec.clone()),
                     None if declares => None,
@@ -228,6 +313,7 @@ impl<'a> Analyzer<'a> {
                     VarFacts {
                         annotation,
                         initializer_type,
+                        builds_object,
                     },
                 );
 
@@ -256,6 +342,7 @@ impl<'a> Analyzer<'a> {
                 location,
             } => {
                 let owner = prefix.concat(&TreePath::new(path.declaration_owner().to_vec(), path.absolute));
+                self.reject_member(SEALED_TYPES, &owner, path.name(), *location);
                 let id = self.tree.register(&owner, *location);
 
                 let Some(name) = path.name().cloned() else {
@@ -290,16 +377,42 @@ impl<'a> Analyzer<'a> {
             },
 
             Declaration::Override { name, value, location } => {
+                self.reject_assignment(prefix, Some(name), *location);
                 let id = self.tree.register(prefix, *location);
                 let folded = fold(self.ast, *value);
 
                 // `parent_type = /some/path`
                 if name.as_str() == vars::PARENT_TYPE {
-                    if let Value::Path(path) = &folded
-                        && let Some(decl) = self.tree.get_mut(id)
-                    {
-                        decl.parent_type = Some(path.clone());
+                    match folded {
+                        Value::Path(path) if !self.tree.is_special_type(&path) => {
+                            if let Some(decl) = self.tree.get_mut(id) {
+                                decl.parent_type = Some(path);
+                            }
+                        },
+                        value => {
+                            let kind = SemaErrorKind::IllegalParentType(value);
+                            self.errors.push(SemaError::new(kind, *location));
+                        },
                     }
+
+                    return;
+                }
+
+                // `__demir_intrin = "Matrix"`
+                if name.as_str() == INTRINSIC_MARKER {
+                    let intrinsic = match &folded {
+                        Value::Text(name) => name.parse().map_err(SemaErrorKind::UnknownIntrinsic),
+                        _ => Err(SemaErrorKind::InvalidIntrinsic),
+                    };
+
+                    match intrinsic {
+                        Ok(intrinsic) => self.tree.set_intrinsic_type(intrinsic, id),
+                        Err(kind) => self.errors.push(SemaError::new(kind, *location)),
+                    }
+
+                    // nothing should come after intrinsics, they are handled inside VM natively
+                    // should this be added in docs? probably?
+                    // TODO: docs
 
                     return;
                 }
@@ -307,6 +420,7 @@ impl<'a> Analyzer<'a> {
                 let inherited = self.tree.var_inherited(id, name).cloned();
                 let declared_type = inherited.as_ref().and_then(|var| var.declared_type.clone());
                 let modifiers = inherited.as_ref().map(|var| var.modifiers).unwrap_or_default();
+                let builds_object = builds_object(self.ast, &self.tree, *value);
 
                 let Some(decl) = self.tree.get_mut(id) else {
                     return;
@@ -314,7 +428,9 @@ impl<'a> Analyzer<'a> {
 
                 let is_already_declared = decl.vars.get(name).is_some_and(|var| var.declared);
                 let initializer_type = initializer_type(self.ast, *value, &folded);
-                self.var_facts.entry((id, name.clone())).or_default().initializer_type = initializer_type;
+                let facts = self.var_facts.entry((id, name.clone())).or_default();
+                facts.initializer_type = initializer_type;
+                facts.builds_object = builds_object;
 
                 decl.vars.insert(
                     name.clone(),
@@ -445,6 +561,25 @@ fn initializer_type(ast: &AST, expr: ExpressionId, value: &Value) -> Option<VarT
     value_kind(value)
 }
 
+/// byond runs these after it sets the constants
+fn builds_object(ast: &AST, tree: &ObjectTree, expr: ExpressionId) -> bool {
+    match ast.get_expr(expr) {
+        Some(Expression::List(_) | Expression::New { .. }) => true,
+        Some(Expression::Grouped(inner)) => builds_object(ast, tree, *inner),
+        // `/proc/matrix() as /matrix`
+        Some(Expression::Call { callee, .. }) => {
+            let Some(Expression::Identifier(name)) = ast.get_expr(*callee) else {
+                return false;
+            };
+
+            tree.proc_inherited(TypeId::ROOT, name)
+                .and_then(|proc| proc.return_type.as_ref())
+                .is_some_and(|ty| ty.path.is_some() || ty.flags.contains(InputType::FILE))
+        },
+        _ => false,
+    }
+}
+
 fn is_boolean_literal(ast: &AST, expr: ExpressionId) -> bool {
     match ast.get_expr(expr) {
         Some(Expression::Literal(Literal::Bool(_))) => true,
@@ -464,12 +599,20 @@ fn value_kind(value: &Value) -> Option<VarTypeKind> {
     }
 }
 
+/// `var/list/mob/L` declares a list, rest of the path is type of its contents
+fn list_type(tree: &ObjectTree, path: &TreePath) -> Option<TypeId> {
+    tree.leading_type(path, IntrinsicType::List).map(|list| list.id)
+}
+
 fn resolve_path(tree: &ObjectTree, path: &TreePath) -> ResolvedVarType {
-    let kinds = match path.segments.as_slice() {
-        [root, ..] if root.as_str() == "list" => vec![VarTypeKind::List],
-        _ => tree.id_of(path).map(VarTypeKind::Object).into_iter().collect(),
-    };
-    ResolvedVarType { kinds, nullable: true }
+    let kind = list_type(tree, path)
+        .map(|_| VarTypeKind::List)
+        .or_else(|| tree.id_of(path).map(VarTypeKind::Object));
+
+    ResolvedVarType {
+        kinds: kind.into_iter().collect(),
+        nullable: true,
+    }
 }
 
 fn resolve_spec(tree: &ObjectTree, spec: &TypeSpec) -> ResolvedVarType {
@@ -544,22 +687,34 @@ mod tests {
         };
     }
 
+    use base::location::FileId;
     use lexer::token::Token;
     use objtree::TypeLocation;
 
     use super::*;
 
     fn analyze_source(source: &str) -> (ObjectTree, Vec<SemaError>) {
-        let (tokens, lexer_errors) = lexer::tokenize(source);
-        assert!(lexer_errors.is_empty(), "{lexer_errors:?}");
-        let tokens = tokens
-            .into_iter()
-            .map(|(token, location)| match token {
-                Token::Identifier("TRUE") => (Token::True, location),
-                Token::Identifier("FALSE") => (Token::False, location),
-                token => (token, location),
-            })
-            .collect::<Vec<_>>();
+        analyze_files(&[source])
+    }
+
+    fn analyze_files(sources: &[&str]) -> (ObjectTree, Vec<SemaError>) {
+        let mut tokens = Vec::new();
+        for (file, source) in sources.iter().enumerate() {
+            let (file_tokens, lexer_errors) = lexer::tokenize(source);
+            assert!(lexer_errors.is_empty(), "{lexer_errors:?}");
+
+            // the previous file's end of file
+            tokens.pop();
+            tokens.extend(file_tokens.into_iter().map(|(token, mut location)| {
+                location.file = FileId(file as u32);
+
+                match token {
+                    Token::Identifier("TRUE") => (Token::True, location),
+                    Token::Identifier("FALSE") => (Token::False, location),
+                    token => (token, location),
+                }
+            }));
+        }
         let mut ast = ast::parse(&tokens).expect("fixture should parse");
 
         analyze(&mut ast)
@@ -585,11 +740,13 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let child = tree.id_of(&TreePath::parse("/datum/child")).unwrap();
         let mob = tree.id_of(&TreePath::parse("/mob")).unwrap();
+        let alist = tree.intrinsic_type(IntrinsicType::Alist).unwrap();
         let kind = |name: &str| tree.resolved_var_type(child, &name.into()).unwrap().clone();
 
         assert_eq!(kind("target").single(), Some(VarTypeKind::Object(mob)));
         assert_eq!(kind("items").single(), Some(VarTypeKind::List));
         assert_eq!(kind("materials").single(), Some(VarTypeKind::List));
+        assert_eq!(kind("pairs").single(), Some(VarTypeKind::Object(alist)));
         assert_eq!(kind("title").single(), Some(VarTypeKind::Text));
         assert!(kind("title").nullable);
         assert_eq!(kind("choice").kinds, [VarTypeKind::Number, VarTypeKind::Text]);
@@ -629,6 +786,37 @@ mod tests {
     }
 
     #[test]
+    fn an_override_above_its_declaration_keeps_its_value() {
+        let source = fixture!("programs/an_override_above_its_declaration_keeps_its_value.dm");
+        let (tree, errors) = analyze_source(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let thing = tree.id_of(&TreePath::parse("/datum/thing")).expect("thing type");
+        let var = |name: &str| tree.var(thing, &name.into()).expect("thing var");
+
+        for name in ["path_form", "block_form", "without_value"] {
+            assert_eq!(var(name).value, Value::Text("override".into()), "{name}");
+            assert!(var(name).declared, "{name}");
+        }
+
+        assert_eq!(var("overridden_twice").value, Value::Text("late".into()));
+
+        let typed = var("typed");
+        assert_eq!(typed.value, Value::Null);
+        assert_eq!(
+            typed.declared_type.as_ref().map(ToString::to_string).as_deref(),
+            Some("/datum/thing")
+        );
+        assert!(typed.modifiers.is_tmp);
+        assert_eq!(
+            var("annotated")
+                .resolved_type
+                .as_ref()
+                .and_then(ResolvedVarType::single),
+            Some(VarTypeKind::Text)
+        );
+    }
+
+    #[test]
     fn repeated_var_declarations_remain_an_error() {
         let source = fixture!("programs/repeated-var-declarations-remain-an-error.dm");
         let (_, errors) = analyze_source(source);
@@ -640,6 +828,56 @@ mod tests {
                 ..
             }] if name.as_str() == "script"
         ));
+    }
+
+    #[test]
+    fn list_arguments_are_checked() {
+        let (_, errors) = analyze_source(fixture!("programs/list_arguments_are_checked.dm"));
+        let errors = errors
+            .iter()
+            .map(|error| format!("{}: {}", error.location.begin.line, error.kind))
+            .collect::<Vec<_>>();
+        let number_key = "list: numbers are not allowed as list keys except in alist()";
+        let arglist = "arglist() cannot be used in a list() or alist()";
+
+        assert_eq!(
+            errors,
+            [
+                format!("8: {number_key}"),
+                format!("9: {arglist}"),
+                format!("10: {number_key}"),
+                format!("14: {number_key}"),
+                format!("15: {arglist}"),
+                format!("16: {arglist}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_derives_from_a_list() {
+        let prelude = fixture!("programs/list_and_alist.dm");
+        let source = fixture!("programs/nothing_derives_from_a_list.dm");
+        let (_, errors) = analyze_files(&[prelude, source]);
+        let errors = errors
+            .iter()
+            .map(|error| format!("{}: {}", error.location.begin.line, error.kind))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            errors,
+            [
+                "1: foo: list derived types are not supported",
+                "2: a: list derived types are not supported",
+                "4: b: list derived types are not supported",
+                "7: len: list derived types are not supported",
+                "9: bar: list derived types are not supported",
+                "11: Add: list derived types are not supported",
+                "13: foo: alist derived types are not supported",
+                "15: New: alist derived types are not supported",
+                "18: illegal parent_type /list",
+                "21: illegal parent_type /alist",
+            ]
+        );
     }
 
     #[test]
@@ -709,6 +947,60 @@ mod tests {
     }
 
     #[test]
+    fn intrinsic_types_are_found_by_their_marker() {
+        let (tree, errors) = analyze_source(fixture!("programs/intrinsic_types_are_found_by_their_marker.dm"));
+        let renamed = tree.id_of(&TreePath::parse("/datum/renamed")).expect("renamed type");
+
+        assert_eq!(tree.intrinsic_type(IntrinsicType::Matrix), Some(renamed));
+        assert_eq!(tree.intrinsic_type(IntrinsicType::List), None);
+        assert!(tree.get(renamed).expect("renamed declaration").vars.is_empty());
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [
+                    SemaError {
+                        kind: SemaErrorKind::UnknownIntrinsic(name),
+                        ..
+                    },
+                    SemaError {
+                        kind: SemaErrorKind::InvalidIntrinsic,
+                        ..
+                    }
+                ] if name == "Bogus"
+            ),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn sealed_types_cannot_be_extended() {
+        let prelude = fixture!("programs/types_outside_datum.dm");
+        let source = fixture!("programs/sealed_types_cannot_be_extended.dm");
+        let (_, errors) = analyze_files(&[prelude, source]);
+        let errors = errors
+            .iter()
+            .map(|error| format!("{}: {}", error.location.begin.line, error.kind))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            errors,
+            [
+                "1: foo: savefile derived types are not supported",
+                "3: x: vector derived types are not supported",
+                "5: New: pixloc derived types are not supported",
+                "7: a: callee derived types are not supported",
+                "9: foo: world derived types are not supported",
+                "12: illegal parent_type /savefile",
+                "15: illegal parent_type /world",
+                "18: illegal parent_type /client/foo",
+                "21: illegal parent_type null",
+                "23: byond_version: savefile derived types are not supported",
+                "25: eof: savefile derived types are not supported",
+            ]
+        );
+    }
+
+    #[test]
     fn overrides_inherit_declarations_through_parent_types() {
         let (tree, errors) = analyze_source(fixture!(
             "programs/overrides_inherit_declarations_through_parent_types.dm"
@@ -727,8 +1019,14 @@ mod tests {
         assert!(
             matches!(
                 kinds.as_slice(),
-                [SemaErrorKind::UnknownVarType(None), SemaErrorKind::UnknownVarType(Some(untyped))]
-                    if untyped.as_str() == "untyped"
+                [
+                    SemaErrorKind::UnknownVarType(Some(missing)),
+                    SemaErrorKind::UnknownVarType(None),
+                    SemaErrorKind::UnknownVarType(Some(hinted)),
+                    SemaErrorKind::UnknownVarType(Some(untyped)),
+                ] if missing.as_str() == "missing"
+                    && hinted.as_str() == "hinted_alist"
+                    && untyped.as_str() == "untyped"
             ),
             "{errors:?}"
         );

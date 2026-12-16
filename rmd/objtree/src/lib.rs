@@ -5,14 +5,25 @@ use base::{
     types::{Identifier, ProcKind, TypeSpec, Value, VarModifiers},
     vars,
 };
-use prelude::Intrinsic;
+use prelude::{Intrinsic, IntrinsicType};
 use std::collections::{HashMap, HashSet};
+
+/// nothing can be added to or derived from these
+pub const SEALED_TYPES: [IntrinsicType; 6] = [
+    IntrinsicType::List,
+    IntrinsicType::Alist,
+    IntrinsicType::Savefile,
+    IntrinsicType::Vector,
+    IntrinsicType::Pixloc,
+    IntrinsicType::Callee,
+];
 
 pub struct ObjectTree {
     types: Vec<TypeDecl>,
     /// Keyed by path segments
     by_path: HashMap<Vec<Identifier>, TypeId>,
     roots: Roots,
+    intrinsic_types: [Option<TypeId>; IntrinsicType::COUNT],
     builtins: Builtins,
 }
 
@@ -114,12 +125,6 @@ pub struct Roots {
     pub mob: Option<TypeId>,
     pub turf: Option<TypeId>,
     pub area: Option<TypeId>,
-    pub world: Option<TypeId>,
-    pub list: Option<TypeId>,
-    pub alist: Option<TypeId>,
-    pub image: Option<TypeId>,
-    pub mutable_appearance: Option<TypeId>,
-    pub matrix: Option<TypeId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -216,12 +221,36 @@ impl ObjectTree {
             by_path: HashMap::from([(Vec::new(), TypeId::ROOT)]),
             types: vec![root],
             roots: Roots::default(),
+            intrinsic_types: [None; IntrinsicType::COUNT],
             builtins: Builtins::default(),
         }
     }
 
     pub fn roots(&self) -> Roots {
         self.roots
+    }
+
+    /// a type that the prelude marks with `__demir_intrin`
+    pub fn intrinsic_type(&self, ty: IntrinsicType) -> Option<TypeId> {
+        self.intrinsic_types[ty as usize]
+    }
+
+    pub fn set_intrinsic_type(&mut self, ty: IntrinsicType, id: TypeId) {
+        self.intrinsic_types[ty as usize] = Some(id);
+    }
+
+    /// the `/list` in `/list/mob`
+    pub fn leading_type(&self, path: &TreePath, ty: IntrinsicType) -> Option<&TypeDecl> {
+        self.get(self.intrinsic_type(ty)?)
+            .filter(|decl| path.starts_with(&decl.path))
+    }
+
+    /// `/list`, `/world` or `/client/foo`, which BYOND keeps apart from `/datum`
+    pub fn is_special_type(&self, path: &TreePath) -> bool {
+        SEALED_TYPES
+            .into_iter()
+            .chain([IntrinsicType::World, IntrinsicType::Client])
+            .any(|ty| self.leading_type(path, ty).is_some())
     }
 
     pub fn builtins(&self) -> &Builtins {
@@ -233,7 +262,7 @@ impl ObjectTree {
         let mut next = 0;
         for decl in self.types.iter_mut().filter(|decl| decl.id != TypeId::ROOT) {
             for var in decl.vars.values_mut() {
-                if var.modifiers.is_static || var.modifiers.is_global {
+                if var.modifiers.is_shared() {
                     var.shared = Some(SharedVarId(next));
                     next += 1;
                 }
@@ -328,12 +357,6 @@ impl ObjectTree {
             [mob] if mob.as_str() == "mob" => &mut self.roots.mob,
             [turf] if turf.as_str() == "turf" => &mut self.roots.turf,
             [area] if area.as_str() == "area" => &mut self.roots.area,
-            [world] if world.as_str() == "world" => &mut self.roots.world,
-            [list] if list.as_str() == "list" => &mut self.roots.list,
-            [alist] if alist.as_str() == "alist" => &mut self.roots.alist,
-            [image] if image.as_str() == "image" => &mut self.roots.image,
-            [appearance] if appearance.as_str() == "mutable_appearance" => &mut self.roots.mutable_appearance,
-            [matrix] if matrix.as_str() == "matrix" => &mut self.roots.matrix,
             [atom, movable] if atom.as_str() == "atom" && movable.as_str() == "movable" => &mut self.roots.movable,
             _ => return,
         };
@@ -341,19 +364,20 @@ impl ObjectTree {
         *slot = Some(id);
     }
 
-    /// `parent_type = /some/path`
+    /// top level types are a `/datum` unless they set `parent_type = /some/path`
     pub fn resolve_parent_types(&mut self) {
+        let defaults = self
+            .types
+            .iter()
+            .filter(|decl| decl.parent == Some(TypeId::ROOT) && !self.is_special_type(&decl.path))
+            .filter_map(|decl| Some((decl.id, self.roots.datum?)));
         let overrides = self
             .types
             .iter()
-            .filter_map(|decl| decl.parent_type.clone().map(|path| (decl.id, path)))
-            .collect::<Vec<(TypeId, TreePath)>>();
+            .filter_map(|decl| Some((decl.id, self.id_of(decl.parent_type.as_ref()?)?)));
+        let parents = defaults.chain(overrides).collect::<Vec<_>>();
 
-        for (id, path) in overrides {
-            let Some(new_parent) = self.by_path.get(&path.segments).copied() else {
-                continue;
-            };
-
+        for (id, new_parent) in parents {
             // a `parent_type` that points back into the subtree would close a cycle
             if self.is_subtype_of(new_parent, id) {
                 continue;
@@ -437,7 +461,7 @@ impl ObjectTree {
 mod tests {
     use base::{location::Location, path::TreePath};
 
-    use crate::{ObjectTree, Roots, TypeId};
+    use crate::{IntrinsicType, ObjectTree, Roots, TypeId};
 
     #[test]
     fn registers_intermediate_types() {
@@ -484,6 +508,28 @@ mod tests {
         let roots = tree.roots();
         assert!(roots.area.is_some_and(|area| tree.is_subtype_of(fake, area)));
         assert!(roots.obj.is_some_and(|obj| !tree.is_subtype_of(fake, obj)));
+    }
+
+    #[test]
+    fn top_level_types_are_datums_by_default() {
+        let mut tree = ObjectTree::new();
+        let [datum, foo, bar, list, client] = ["/datum", "/foo", "/foo/bar", "/list", "/client"]
+            .map(|path| tree.register(&TreePath::parse(path), Location::default()));
+        tree.set_intrinsic_type(IntrinsicType::List, list);
+        tree.set_intrinsic_type(IntrinsicType::Client, client);
+
+        // a type that is below `/datum` can't become its parent
+        for (id, parent) in [(datum, "/foo"), (client, "/datum")] {
+            if let Some(decl) = tree.get_mut(id) {
+                decl.parent_type = Some(TreePath::parse(parent));
+            }
+        }
+
+        tree.resolve_parent_types();
+
+        assert_eq!(tree.descendants(datum), vec![datum, foo, bar, client]);
+        assert_eq!(tree.get(datum).and_then(|decl| decl.parent), Some(TypeId::ROOT));
+        assert_eq!(tree.get(list).and_then(|decl| decl.parent), Some(TypeId::ROOT));
     }
 
     /// `/obj/item { parent_type = /obj/item/sword }` would make `/obj/item` its own descendant.

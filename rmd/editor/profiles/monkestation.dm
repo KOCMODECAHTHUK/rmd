@@ -1,8 +1,8 @@
 // rmd embeds this profile for the Forced bundled profile setting. To make the profile part of a
-// Monkestation checkout instead, copy it there and `#include` it from `tgstation.dme` after
-// `// END_INCLUDE`. BYOND skips it because of the guard below. The build tool passes CBT, which
-// MAP_SWITCH needs to pick the runtime rock and wall icons, so also `#define CBT` inside the dme's
-// `__DEMIR_BAKE__` branch.
+// Monkestation checkout instead, copy it there and `#include` it anywhere in `tgstation.dme`. BYOND
+// skips it because of the guard below. The build tool passes CBT, which MAP_SWITCH needs to pick
+// the runtime rock and wall icons, so also `#define CBT` above the dme's includes, in its own
+// `#ifdef __DEMIR_BAKE__` block.
 //
 // The profile runs the codebase's own smoothing and icon code without starting any subsystem.
 // `Initialize(TRUE)` faults on nearly every atom, so each hook sets up only the vars its icon code
@@ -86,6 +86,10 @@
 	InitGlobalalldirs()
 	InitGlobaladjacent_direction_lookup()
 	InitGlobalpipe_color_name()
+	InitGlobalsortInstance()
+	InitGlobalpipe_colors_ordered()
+	InitGlobaltopdown_planes()
+	InitGlobalai_status_display_emotes()
 	InitGlobalwire_node_generating_types()
 	InitGlobalemissive_color()
 	InitGlobalem_block_color()
@@ -164,8 +168,6 @@
 	var/preview_state = icon_state
 	var/gags = greyscale_config
 	greyscale_config = null
-	nodes = list()
-	nodes.len = device_type
 	atmos_init()
 	if(gags)
 		icon_state = preview_state
@@ -253,8 +255,7 @@
 	if(!own_sill)
 		return
 
-	var/image/preview = new
-	preview.appearance = own_sill.appearance
+	var/image/preview = image(own_sill)
 	preview.appearance_flags |= RESET_COLOR | RESET_ALPHA
 	overlays += preview
 
@@ -292,8 +293,7 @@
 	icon_state = null
 	overlays = list()
 	for(var/atom/movable/spawned in owned_spawned)
-		var/image/preview = new
-		preview.appearance = spawned.appearance
+		var/image/preview = image(spawned)
 		overlays += preview
 
 	demir_preview_window_sill()
@@ -621,9 +621,17 @@
 // can_be_node().
 /obj/machinery/atmospherics/demir_prepare_state()
 	..()
+	nodes = list()
+	nodes.len = device_type
 	if(pipe_flags & PIPING_CARDINAL_AUTONORMALIZE)
 		normalize_cardinal_directions()
 	set_init_directions(initialize_directions)
+
+// The heating pad's icon reads its gas, which New() creates.
+/obj/machinery/atmospherics/components/unary/artifact_heatingpad/demir_prepare_state()
+	..()
+	airs = list()
+	airs.len = device_type
 
 // Same as the switch's Initialize(). Its icon and light read the area it controls.
 /obj/machinery/light_switch/demir_prepare_state()

@@ -19,6 +19,12 @@ fn pp(files: &[(&str, &str)]) -> String {
 
 /// [`pp`], also handing back what the run complained about.
 fn pp_with_errors(files: &[(&str, impl AsRef<[u8]>)]) -> (String, Vec<String>) {
+    pp_configured(files, |preprocessor| preprocessor)
+}
+
+fn pp_configured(
+    files: &[(&str, impl AsRef<[u8]>)], configure: impl for<'a> FnOnce(Preprocessor<'a>) -> Preprocessor<'a>,
+) -> (String, Vec<String>) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -32,9 +38,7 @@ fn pp_with_errors(files: &[(&str, impl AsRef<[u8]>)]) -> (String, Vec<String>) {
     }
 
     let arena = StrArena::new();
-    let result = Preprocessor::new(&arena)
-        .without_core()
-        .without_prelude()
+    let result = configure(Preprocessor::new(&arena).without_core().without_prelude())
         .run(dir.join(files[0].0))
         .expect("preprocess");
     let rendered = render(&result.tokens);
@@ -677,33 +681,36 @@ fn a_missing_include_still_reports_a_missing_file() {
 }
 
 #[test]
-fn a_macro_defined_after_its_use_expands_at_the_use() {
-    let (rendered, errors) = pp_with_errors(&[("entry.dm", fixture!("programs/macro-used-before-define.dm"))]);
-    assert!(errors.is_empty(), "{errors:?}");
+fn a_macro_defined_after_its_use_is_reported_at_the_use() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rmd-macro-order-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let entry = dir.join("entry.dm");
+    fs::write(&entry, fixture!("programs/macro-used-before-define.dm")).expect("write entry");
+
+    let arena = StrArena::new();
+    let result = Preprocessor::new(&arena)
+        .without_core()
+        .without_prelude()
+        .run(&entry)
+        .expect("preprocess");
+    let uses = result.tokens.iter().filter_map(|(token, location)| match token {
+        Token::Identifier(name) => Some((*name, *location)),
+        _ => None,
+    });
+    let errors = macros_used_before_definition(&result.defines, &result.sources, &dir, uses);
+    fs::remove_dir_all(&dir).expect("remove temp dir");
+
+    let errors = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
     assert_eq!(
-        rendered,
-        "/ proc / early ( )\n> return 1\n< / proc / late ( )\n> return 2 + SELF + CALL\n<"
+        errors,
+        [
+            "error DR0404 at 2:9: 'LATER' is used before its #define at entry.dm:4:1, macros only apply after \
+             they are defined"
+        ]
     );
-}
-
-#[test]
-fn forward_expansion_uses_the_first_active_definition_and_respects_undef() {
-    let (rendered, errors) = pp_with_errors(&[
-        ("entry.dm", "#include \"use.dm\"\n#include \"defs.dm\"\n"),
-        (
-            "use.dm",
-            "#if defined(VALUE) || VALUE\n#error too early\n#endif\nWRAP(VALUE)\n",
-        ),
-        (
-            "defs.dm",
-            "#if 0\n#define WRAP(x) wrong\n#endif\n\
-             #define WRAP(x) #x = x + __LINE__\n\
-             #define VALUE 10\nVALUE\n#undef VALUE\nVALUE\n#define VALUE 20\nVALUE\n",
-        ),
-    ]);
-
-    assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(rendered, "@\"VALUE\" = 10 + 4\n10\nVALUE\n20");
 }
 
 #[test]
@@ -776,6 +783,137 @@ fn the_postlude_runs_after_the_entry_and_shares_its_defines() {
     assert!(rendered.contains("/ datum / injected\n> var / value = 7"), "{rendered}");
 }
 
+fn bake_with_postlude(files: &[(&str, &str)], baking: bool) -> (String, Vec<String>) {
+    pp_configured(files, |preprocessor| {
+        preprocessor
+            .with_baking(baking)
+            .with_postlude([PreludeFile::Embedded("<postlude.dm>", "postlude\n")])
+    })
+}
+
+#[test]
+fn profiles_are_read_after_the_codebase_in_include_order() {
+    let files = [
+        (
+            "entry.dm",
+            "#include \"first.dm\"\n#include \"second.dm\"\n#include \"code.dm\"\n",
+        ),
+        (
+            "first.dm",
+            "// a comment\n\n#ifdef __DEMIR_BAKE__\n#include \"nested.dm\"\nfirst LATE\n#endif\n",
+        ),
+        ("nested.dm", "#ifdef __DEMIR_BAKE__\nnested\n#endif\n"),
+        ("second.dm", "\t#ifdef __DEMIR_BAKE__\nsecond\n\t#endif\n"),
+        ("code.dm", "#define LATE 5\ncode\n"),
+    ];
+
+    let (rendered, errors) = bake_with_postlude(&files, true);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rendered, "code\nnested\nfirst 5\nsecond\npostlude");
+
+    let (rendered, errors) = bake_with_postlude(&files, false);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rendered, "code\npostlude");
+}
+
+#[test]
+fn only_the_bake_block_is_deferred_and_the_text_around_it_stays() {
+    let files = [
+        ("entry.dm", "#include \"profile.dm\"\n#include \"code.dm\"\n"),
+        (
+            "profile.dm",
+            "#define BEFORE 1\n/before\n\ta\n#ifdef __DEMIR_BAKE__\n#define JOIN(x) \\\n\tx + \\\n\tLATE\n/late\n\tJOIN(b)\n\
+             #undef JOIN\n#else\n/skipped\n#endif\n#define AFTER 2\n/after\n\tc\n",
+        ),
+        ("code.dm", "#define LATE 5\n/code\n\tBEFORE + AFTER\n"),
+    ];
+
+    let (rendered, errors) = bake_with_postlude(&files, true);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        rendered,
+        "/ before\n> a\n< / after\n> c\n< / code\n> 1 + 2\n< / late\n> b + 5\n< postlude"
+    );
+}
+
+#[test]
+fn bake_blocks_without_definitions_stay_in_place() {
+    let files = [
+        (
+            "entry.dm",
+            "#ifdef __DEMIR_BAKE__\n// a comment\n#define CBT\n#endif\n#include \"code.dm\"\n",
+        ),
+        (
+            "code.dm",
+            "#ifdef CBT\n/code\n\ta\n#ifdef __DEMIR_BAKE__\n\tb\n#endif\n\tlist(\n#ifdef __DEMIR_BAKE__\nc,\n#endif\nd)\n\
+             #endif\n",
+        ),
+    ];
+
+    let (rendered, errors) = bake_with_postlude(&files, true);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rendered, "/ code\n> a\nb\nlist ( c , d )\n< postlude");
+}
+
+#[test]
+fn deferred_blocks_keep_their_own_macros() {
+    let files = [
+        (
+            "entry.dm",
+            "#ifdef __DEMIR_BAKE__\n#define GROUP 1\n/first\n\tGROUP\n#undef GROUP\n#endif\n#include \"second.dm\"\ncode\n",
+        ),
+        (
+            "second.dm",
+            "#ifdef __DEMIR_BAKE__\n#define GROUP 2\n/second\n\tGROUP\n#undef GROUP\n#endif",
+        ),
+    ];
+
+    let (rendered, errors) = bake_with_postlude(&files, true);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rendered, "code\n/ first\n> 1\n< / second\n> 2\n< postlude");
+}
+
+#[test]
+fn an_unbaked_ifndef_block_is_not_deferred() {
+    let files = [("entry.dm", "#ifndef __DEMIR_BAKE__\n/first\n#endif\n/second\n")];
+
+    let (rendered, errors) = bake_with_postlude(&files, false);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rendered, "/ first\n/ second\npostlude");
+}
+
+#[test]
+fn lexer_errors_around_a_deferred_block_are_reported_once() {
+    let bad = "/bad\n\t\ta\n\tb\n   c\n";
+    for source in [
+        format!("#ifdef __DEMIR_BAKE__\n{bad}#endif\n"),
+        format!("{bad}#ifdef __DEMIR_BAKE__\n/good\n#endif\n"),
+    ] {
+        let (_, errors) = bake_with_postlude(&[("entry.dm", &source)], true);
+        assert!(
+            matches!(errors.as_slice(), [error] if error.contains("inconsistent indentation")),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn including_a_profile_twice_is_reported_and_reads_it_once() {
+    let (rendered, errors) = bake_with_postlude(
+        &[
+            ("entry.dm", "#include \"profile.dm\"\n#include \"profile.dm\"\ncode\n"),
+            ("profile.dm", "#ifdef __DEMIR_BAKE__\nprofile\n#endif\n"),
+        ],
+        true,
+    );
+
+    assert_eq!(rendered, "code\nprofile\npostlude");
+    assert!(
+        matches!(errors.as_slice(), [error] if error.contains("was already included")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn baking_disables_mapping_compatibility_defines() {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -795,7 +933,7 @@ fn baking_disables_mapping_compatibility_defines() {
     let _ = fs::remove_dir_all(&dir);
 
     assert!(result.is_ok(), "{:?}", result.errors);
-    assert!(result.defines.is_defined("__DEMIR_BAKE__"));
+    assert!(result.defines.is_defined(BAKE_DEFINE));
     assert!(!result.defines.is_defined("FASTDMM"));
     assert!(!result.defines.is_defined("SPACEMAN_DMM"));
 }

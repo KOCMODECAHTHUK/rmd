@@ -5,6 +5,8 @@ pub const STDDEF_EXT_SOURCE: &str = include_str!("../stddef_ext.dm");
 pub const DEMIR_SOURCE: &str = include_str!("../demir.dm");
 pub const IMGUI_SOURCE: &str = include_str!("../imgui.dm");
 
+pub const BAKE_DEFINE: &str = "__DEMIR_BAKE__";
+
 include!(concat!(env!("OUT_DIR"), "/intrinsic.rs"));
 
 #[cfg(test)]
@@ -34,6 +36,10 @@ mod tests {
         assert_eq!("ImguiEndPopup".parse::<Intrinsic>().unwrap(), Intrinsic::ImguiEndPopup);
         assert_eq!("ListAdd".parse::<Intrinsic>().unwrap(), Intrinsic::ListAdd);
         assert!("Bogus".parse::<Intrinsic>().is_err());
+
+        assert_eq!("Matrix".parse::<IntrinsicType>().unwrap(), IntrinsicType::Matrix);
+        assert_eq!("List".parse::<IntrinsicType>().unwrap(), IntrinsicType::List);
+        assert!("CtorMatrix".parse::<IntrinsicType>().is_err());
     }
 
     #[test]

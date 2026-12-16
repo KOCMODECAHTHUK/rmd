@@ -73,6 +73,21 @@ fn hook(tree: &ObjectTree, index: &ProcIndex, hook: ProfileHook) -> base::types:
         .expect("fixture hook should exist")
 }
 
+fn fault(tree: &ObjectTree, module: &codegen::Module, name: &str) -> FaultKind {
+    Runtime::default()
+        .run(
+            tree,
+            module,
+            proc(tree, &module.index, name),
+            None,
+            None,
+            Vec::new(),
+            Limits::default(),
+        )
+        .expect_err(name)
+        .kind
+}
+
 fn run(source: &str, name: &str) -> GenericValue {
     let (tree, module) = compile(source);
     Runtime::default()
@@ -3220,14 +3235,38 @@ fn named_and_arglist_arguments_keep_their_layout() {
 }
 
 #[test]
-fn positional_arguments_fill_parameters_left_open_by_named_arguments() {
+fn arguments_go_where_their_names_say() {
+    let source = fixture!("programs/arguments_go_where_their_names_say.dm");
     assert_eq!(
-        run(
-            fixture!("programs/positional_arguments_fill_parameters_left_open_by_named_arguments.dm"),
-            "test",
-        ),
-        123.into()
+        run(source, "values"),
+        "3,2,null,x=3 1,4,3,null,x=1 2,null,x=2 7,null,x=7 7,5,x=7".into()
     );
+    assert_eq!(run(source, "places"), "110100".into());
+    assert_eq!(
+        run(source, "colors"),
+        "#030201 #0102ff04 #89b1c4 #5e4a4f #622114".into()
+    );
+
+    let (tree, module) = compile(source);
+    for (name, message) in [
+        ("unknown_name", "bad arg name 'bogus'"),
+        ("name_of_the_parent", "bad arg name 'y'"),
+        (
+            "positional_after_named",
+            "positional parameters must precede all named args",
+        ),
+        ("name_for_a_list", "illegal use of list2args() or named parameters"),
+        (
+            "name_without_a_constructor",
+            "illegal use of list2args() or named parameters",
+        ),
+    ] {
+        assert_eq!(
+            fault(&tree, &module, name),
+            FaultKind::InvalidOperation(message.into()),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -3783,14 +3822,10 @@ fn equivalence_compares_contents_like_byond() {
     );
 }
 
-/// `/alist` is a list, not a plain object, so `new` has to take the same path `/list` does.
 #[test]
-fn new_alist_is_a_list_seeded_from_its_pairs() {
+fn new_alist_takes_its_keys_from_arglist() {
     assert_eq!(
-        run(
-            fixture!("programs/new_alist_is_a_list_seeded_from_its_pairs.dm"),
-            "test",
-        ),
+        run(fixture!("programs/new_alist_takes_its_keys_from_arglist.dm"), "test",),
         3.into()
     );
 }
@@ -3939,7 +3974,7 @@ fn appearance_arguments_follow_the_declared_signature() {
             fixture!("programs/appearance_arguments_follow_the_declared_signature.dm"),
             "test",
         ),
-        67.into()
+        76.into()
     );
 }
 
@@ -3976,42 +4011,233 @@ fn list_splice_replaces_a_range() {
     );
 }
 
-/// List methods use the object tree like datum methods. A user declaration replaces the prelude
-/// intrinsic and receives the list itself as `src`.
 #[test]
-fn list_methods_are_overridable_dm_procs_with_list_src() {
-    assert_eq!(
-        run(
-            fixture!("programs/list_methods_are_overridable_dm_procs_with_list_src.dm"),
-            "test",
+fn alists_have_no_positions() {
+    let source = fixture!("programs/alists_have_no_positions.dm");
+    let (tree, module) = compile(source);
+
+    for (name, message) in [
+        ("insert", "insert not allowed for this list"),
+        ("swap", "swap not allowed for this list"),
+        ("splice", "special list may not be spliced"),
+        ("copy_range", "list index out of bounds"),
+        ("cut_range", "list index out of bounds"),
+        ("set_len", "length of strict associative list can only be set to 0"),
+    ] {
+        assert_eq!(
+            fault(&tree, &module, name),
+            FaultKind::InvalidOperation(message.into()),
+            "{name}"
+        );
+    }
+
+    assert_eq!(run(source, "whole_ranges"), "0 2 0 0".into());
+}
+
+#[test]
+fn list_operators_count_copies() {
+    let source = fixture!("programs/list_operators_count_copies.dm");
+
+    for (name, expected) in [
+        ("or", "abacc ab abc"),
+        ("and", "aac a 0"),
+        ("xor", "abcc ba"),
+        ("xor_item", "ba ab abac"),
+        ("in_place", "abaac ac cd"),
+        ("null_left", "1 1 1 0 1"),
+    ] {
+        assert_eq!(run(source, name), expected.into(), "{name}");
+    }
+
+    let (tree, module) = compile(source);
+    for name in ["null_or_in_place", "null_xor_in_place"] {
+        assert_eq!(
+            fault(&tree, &module, name),
+            FaultKind::InvalidOperation("type mismatch: null and a list".into()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn copies_of_a_key_share_their_value() {
+    let source = fixture!("programs/copies_of_a_key_share_their_value.dm");
+
+    for (name, expected) in [
+        ("added", "a1ba1 a2ba2a2 a2a2a2a2"),
+        ("inserted", "a1ca1b bcab"),
+        ("removed", "a1b2a1 b2a ab2 b2a cb2a ab2 a1b2"),
+        ("json", r#"{"a":1,"a":1}"#),
+    ] {
+        assert_eq!(run(source, name), expected.into(), "{name}");
+    }
+}
+
+#[test]
+fn lists_are_filled_by_position() {
+    let source = fixture!("programs/lists_are_filled_by_position.dm");
+
+    for (name, expected) in [
+        ("literals", "a2 a1a1 x7z null1"),
+        ("initializers", "a2 2 3 1 2 1"),
+        ("sizes", "2 3 1 0 0 1"),
+        ("alists", "1 2 3 2 0 "),
+        (
+            "alist_order",
+            "null z a /obj -3 0 2.5 10|null-z-a-/obj--3-0-2.5-10|-3 10",
         ),
-        272.into()
+    ] {
+        assert_eq!(run(source, name), expected.into(), "{name}");
+    }
+
+    let (tree, module) = compile(source);
+    for (name, reason) in [
+        ("repeated_key", "list index out of bounds"),
+        ("number_key", "list index out of bounds"),
+        ("new_alist_of_an_item", "arglist required in new /alist()"),
+        ("new_alist_of_an_alist", "cannot read from list"),
+    ] {
+        assert_eq!(
+            fault(&tree, &module, name),
+            FaultKind::InvalidOperation(reason.into()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn reading_lists_matches_byond() {
+    let source = fixture!("programs/reading_lists.dm");
+
+    for (name, expected) in [
+        ("types", "/list /alist 0"),
+        ("calls", "1 0 0 1"),
+        ("extremes", "a b 1 1 a 1 1"),
+        ("values", "5 6 6 0 1"),
+        ("value_cuts", "2 2 3 bc ab a"),
+        ("alist_removal", "2 1"),
+        ("lengths", "0 0"),
+        ("insert_position", "3 2"),
+    ] {
+        assert_eq!(run(source, name), expected.into(), "{name}");
+    }
+
+    let (tree, module) = compile(source);
+    for (name, reason) in [
+        ("zero", "list index out of bounds"),
+        ("past_the_end", "list index out of bounds"),
+        ("negative", "list index out of bounds"),
+        ("constant_index", "list index out of bounds"),
+        ("null_list", "cannot read from list"),
+        ("null_list_key", "bad index"),
+        ("insert_nothing", "not enough arguments"),
+    ] {
+        assert_eq!(
+            fault(&tree, &module, name),
+            FaultKind::InvalidOperation(reason.into()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn images_are_filled_before_new() {
+    let source = fixture!("programs/images_are_filled_before_new.dm");
+
+    for (name, expected) in [
+        ("constructors", "new4:a:5 = a:5, new3:b:-1 = b:-1, silent:c = c:-1"),
+        ("nulls", "new4:preset:7 = preset:7, new9:preset:7 = preset:7"),
+        ("state_second", "new4:a:5 = a:5, new9:b:6 = b:6"),
+        ("wrong_types", "new1:a:-1 = a:-1, new4::0 = :0"),
+        (
+            "copies",
+            "new1:source:4 = source:4, new1:source:4 = source:4, new3:b:4 = b:4",
+        ),
+        ("overrides", "new1:source:3 = source:3"),
+        (
+            "mutable",
+            "new1:source:4 = source:4, new2:source:4 = source:4, new3::-1 = :-1",
+        ),
+        ("mutable_defaults", "new0::-1 = :-1 1"),
+        ("location", "1 0"),
+        ("appearance", "own= source:4 1,1"),
+        (
+            "kept_direction",
+            "10 10s 41s 10 10s 41s 10 10s 41s 41s 41s 41s 10 10s 41s ",
+        ),
+    ] {
+        assert_eq!(run(source, name), expected.into(), "{name}");
+    }
+
+    let (tree, module) = compile(source);
+    assert_eq!(
+        fault(&tree, &module, "unknown_argument"),
+        FaultKind::InvalidOperation("bad arg name 'bogus'".into())
     );
 }
 
-/// The prelude declaration remains in the normal override chain, so `..()` reaches the intrinsic
-/// implementation and keeps the original list receiver.
 #[test]
-fn list_method_overrides_can_call_the_intrinsic_super_proc() {
-    assert_eq!(
-        run(
-            fixture!("programs/list_method_overrides_can_call_the_intrinsic_super_proc.dm"),
-            "test",
-        ),
-        33.into()
-    );
+fn top_level_types_are_datums() {
+    let source = fixture!("programs/top_level_types_are_datums.dm");
+
+    for (name, expected) in [
+        ("parents", "1 /datum /foo 1 1"),
+        ("inherited", "foo datum, 5 6, hello /foo, hello /matrix 5"),
+        ("atoms", "/datum datum 5 hello /obj 1, /datum datum 5 hello /image 1"),
+        ("outside", "0 0 0 1"),
+        ("types", "2 0"),
+    ] {
+        assert_eq!(run(source, name), expected.into(), "{name}");
+    }
 }
 
-/// `/alist` has its own runtime kind but inherits the ordinary `/list` proc declarations.
 #[test]
-fn alists_inherit_list_intrinsics_through_proc_dispatch() {
-    assert_eq!(
-        run(
-            fixture!("programs/alists_inherit_list_intrinsics_through_proc_dispatch.dm"),
-            "test",
-        ),
-        12.into()
-    );
+fn removing_takes_the_last_duplicate() {
+    let source = fixture!("programs/removing_takes_the_last_duplicate.dm");
+
+    for (name, expected) in [
+        ("subtract", "abac abc aba abaca"),
+        ("subtract_in_place", "abac ac"),
+        ("remove", "aba 1 0"),
+        ("remove_all", "bc 3"),
+        ("value", "ab 1 2"),
+    ] {
+        assert_eq!(run(source, name), expected.into(), "{name}");
+    }
+}
+
+#[test]
+fn list_positions_match_byond() {
+    let source = fixture!("programs/list_positions_match_byond.dm");
+
+    for (name, expected) in [
+        ("copies", "abc abc bc ab abc  "),
+        ("cuts", " bc ac abc abc"),
+        ("inserts", "abcx abcx abcx xabc abcx"),
+        ("finds", "2 2 0 0 0 0"),
+        ("splices", "abx axbc xc abcx xbc"),
+        ("joins", "bc ab  abc"),
+    ] {
+        assert_eq!(run(source, name), expected.into(), "{name}");
+    }
+
+    let (tree, module) = compile(source);
+    for name in [
+        "copy_negative",
+        "copy_past_the_end",
+        "cut_negative",
+        "splice_without_items",
+        "insert_past_the_end",
+        "find_past_the_end",
+        "swap_zero",
+        "swap_negative",
+    ] {
+        assert_eq!(
+            fault(&tree, &module, name),
+            FaultKind::InvalidOperation("list index out of bounds".into()),
+            "{name}"
+        );
+    }
 }
 
 /// Every object var and list entry on a bake heap holds one of these, a million atoms' worth on a
@@ -4705,7 +4931,7 @@ fn demir_toml_decode_converts_to_dm_values() {
         "{:?}",
         fault.kind
     );
-    assert_eq!(run(source, "caught").display(), "caught: 1|1");
+    assert_eq!(run(source, "caught").display(), "caught: 1|1|0");
 }
 
 #[test]

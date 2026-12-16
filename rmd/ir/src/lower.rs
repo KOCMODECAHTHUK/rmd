@@ -7,17 +7,21 @@ use base::{
 
 use ast::{AST, Declaration, intrinsic::intrinsic_marker};
 use objtree::{ObjectTree, TypeId};
-use prelude::Intrinsic;
+use prelude::{Intrinsic, IntrinsicType};
 
 use crate::{IrModuleBuilder, Module, ProcIndex, opt::OptimizationTimings};
 
 /// walks declarations in the same order as semantic analysis, so proc ids match its walk
 pub fn lower(ast: &AST, tree: &ObjectTree, builtin_files: &[FileId], optimize: bool) -> (Module, OptimizationTimings) {
+    let list_type = tree
+        .intrinsic_type(IntrinsicType::List)
+        .and_then(|id| tree.get(id))
+        .map(|list| list.path.clone());
     let mut lowering = Lowering {
         ast,
         tree,
         builtin_files,
-        builder: IrModuleBuilder::new(ast),
+        builder: IrModuleBuilder::new(ast).with_list_type(list_type),
         index: ProcIndex::default(),
     };
 
@@ -65,6 +69,12 @@ impl Lowering<'_> {
                 };
 
                 let declares = path.flags.contains(PathFlags::IS_VAR);
+
+                // another definition of this var won
+                if declares && self.tree.var(id, &name).is_some_and(|var| var.location != *location) {
+                    return;
+                }
+
                 let declared_type = var_type
                     .clone()
                     .or_else(|| (!declares).then(|| self.declared_type(id, &name)).flatten());

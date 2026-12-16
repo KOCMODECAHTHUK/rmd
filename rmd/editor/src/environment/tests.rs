@@ -148,24 +148,30 @@ fn invalid_default_declarations_are_diagnostics_and_disable_baking() {
 }
 
 #[test]
-fn a_profile_can_bake_with_a_macro_defined_after_its_include() {
+fn a_profile_included_first_uses_later_macros_and_overrides_later_procs() {
     let entry = fixture(
         r#"
-#ifdef __DEMIR_BAKE__
 #include "profile.dm"
-#define LATE_CALL() target.icon_state = "baked"
-#endif
+#define LATE_CALL(target) target.icon_state = "baked"
+
+/atom/proc/late_proc()
+    return 1
 "#,
     );
     let profile = entry.with_file_name("profile.dm");
     std::fs::write(
-        profile,
+        &profile,
         r#"
+#ifdef __DEMIR_BAKE__
 /datum/demir/test
     default = TRUE
 
 /datum/demir/test/bake(atom/target)
-    LATE_CALL()
+    LATE_CALL(target)
+
+/atom/late_proc()
+    return 2
+#endif
 "#,
     )
     .expect("write profile");
@@ -176,7 +182,15 @@ fn a_profile_can_bake_with_a_macro_defined_after_its_include() {
         "{:?}",
         diagnostics.bake_preprocess
     );
-    assert!(environment.bake_program.is_some());
+
+    let program = environment.bake_program.as_ref().expect("bake program");
+    let atom = program.tree.roots().atom.expect("atom type");
+    let late_proc = program
+        .tree
+        .proc_inherited(atom, &"late_proc".into())
+        .expect("late proc");
+    let source = &environment.bake_files[late_proc.location.file.0 as usize];
+    assert_eq!(source.file_name(), profile.file_name());
 
     std::fs::remove_dir_all(entry.parent().expect("fixture parent")).expect("remove fixture");
 }
