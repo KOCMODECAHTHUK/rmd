@@ -21,6 +21,8 @@ mod focus;
 mod frame;
 mod frontend;
 mod fuzzy;
+#[cfg_attr(not(test), allow(dead_code))]
+mod generator_preview;
 mod git;
 mod gizmo;
 mod inspector;

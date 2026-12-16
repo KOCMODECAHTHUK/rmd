@@ -6,6 +6,9 @@ members = ["rmd/*"]
 edition = "2024"
 
 [workspace.dependencies]
+noise = "0.9"
+rand = { version = "0.10", features = ["sys_rng"] }
+rand_chacha = "0.10"
 ast = { path = "rmd/ast" }
 base = { path = "rmd/base" }
 codegen = { path = "rmd/codegen" }

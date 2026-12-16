@@ -9,6 +9,9 @@ path = "src/main.rs"
 
 [dependencies]
 bitflags.workspace = true
+noise.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
 base.workspace = true
 defines.workspace = true
 preprocessor.workspace = true

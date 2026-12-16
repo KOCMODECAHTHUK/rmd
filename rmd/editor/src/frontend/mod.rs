@@ -244,6 +244,7 @@ pub struct UiState {
     pub(crate) pending_fill_warning: Option<PendingFillWarning>,
     pub(crate) popup_was_open: bool,
     pub(crate) new_map_dialog: Option<NewMapDialog>,
+    pub(crate) generate_preview_dialog: Option<crate::generator_preview::GeneratePreviewDialog>,
     pub(crate) new_level_dialog: Option<NewLevelDialog>,
     pub(crate) delete_level_dialog: Option<DeleteLevelDialog>,
     pub(crate) resize_map_dialog: Option<ResizeMapDialog>,
@@ -331,6 +332,7 @@ impl UiState {
             pending_fill_warning: None,
             popup_was_open: false,
             new_map_dialog: None,
+            generate_preview_dialog: None,
             new_level_dialog: None,
             delete_level_dialog: None,
             resize_map_dialog: None,
@@ -552,6 +554,14 @@ impl UiState {
         }
 
         let pick_new_map_path = self.draw_new_map(ui, session, welcome.new_map_dialog || menu.new_map);
+        if menu.generate_preview && session.tree().is_some() {
+            self.generate_preview_dialog = Some(crate::generator_preview::GeneratePreviewDialog::new(session));
+            ui.open_popup(crate::generator_preview::GENERATE_PREVIEW_POPUP);
+        }
+        if crate::generator_preview::draw_generate_preview_dialog(ui, session, &mut self.generate_preview_dialog) {
+            self.show_welcome = false;
+            self.request_refit(session.state.active());
+        }
         let load_popup = self.draw_load_window(ui, load);
         let (map_views, picking) = self.draw_open_maps(ui, session, settings, menu.refit);
         if settings.show_dm_ui {

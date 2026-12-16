@@ -27,6 +27,7 @@ pub(super) struct MenuActions {
     pub(super) show_about: bool,
     pub(super) open_save_dialog: bool,
     pub(super) new_map: bool,
+    pub(super) generate_preview: bool,
     pub(super) save_all: bool,
     pub(super) close_map: bool,
     pub(super) close_all: bool,
@@ -102,6 +103,13 @@ impl UiState {
         }
         if ui.menu_item_enabled_selected_no_shortcut("New map...", false, session.tree().is_some() && !loading) {
             actions.new_map = true;
+        }
+        if ui.menu_item_enabled_selected_no_shortcut(
+            "Generate planet preview...",
+            false,
+            session.tree().is_some() && !loading,
+        ) {
+            actions.generate_preview = true;
         }
         if ui.menu_item_enabled_selected_no_shortcut("Open map...", false, session.tree().is_some() && !loading) {
             actions.open = Some(OpenRequest::PickMap);
